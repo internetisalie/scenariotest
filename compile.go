@@ -45,6 +45,7 @@ var comparisonNames = map[string]bool{
 }
 
 type functionDef struct {
+	library  int
 	name     string
 	params   []string
 	paramSet map[string]bool
@@ -64,11 +65,12 @@ type callContext struct {
 }
 
 type callFrame struct {
-	name string
+	Call
 	body int
 }
 
 type stepLocation struct {
+	source Source
 	number int
 	frames []callFrame
 }
@@ -76,7 +78,7 @@ type stepLocation struct {
 func (l stepLocation) String() string {
 	text := fmt.Sprintf("step %d", l.number)
 	for _, frame := range l.frames {
-		text += fmt.Sprintf(" call %s body %d", frame.name, frame.body)
+		text += fmt.Sprintf(" call %s body %d", frame.Name, frame.body)
 	}
 	return text
 }
@@ -100,6 +102,19 @@ func Compile(v Vocabulary, document []byte, libraries ...[]byte) ([]Step, error)
 
 // Compile applies the same step deadlines as Limits.Run without dispatching.
 func (l Limits) Compile(v Vocabulary, document []byte, libraries ...[]byte) ([]Step, error) {
+	steps, err := l.compile(v, document, libraries...)
+	if err != nil {
+		f := &Failure{Event: Event{Kind: InvalidDocument}, Err: err}
+		var at *mappingError
+		if errors.As(err, &at) {
+			f.Step = at.step
+		}
+		return nil, f
+	}
+	return steps, nil
+}
+
+func (l Limits) compile(v Vocabulary, document []byte, libraries ...[]byte) ([]Step, error) {
 	if l.MaxWithin == 0 {
 		l.MaxWithin = maxWithin
 	}
@@ -164,6 +179,9 @@ func (l Limits) Compile(v Vocabulary, document []byte, libraries ...[]byte) ([]S
 		parsed, err := parseLibrary(library, i+1, v)
 		if err != nil {
 			return nil, err
+		}
+		for _, def := range parsed {
+			def.library = i + 1
 		}
 		if err := mergeFunctionDefs(defs, parsed); err != nil {
 			return nil, err
@@ -413,7 +431,7 @@ func (l Limits) validateDefinitions(v Vocabulary, defs map[string]*functionDef) 
 		check := compiler{limits: l, v: v, defs: defs, template: def, captures: make(map[string]bool)}
 		ctx := &callContext{params: def.paramSet, concrete: false}
 		for i, node := range def.body.Content {
-			if err := check.compileStepNode(node, stepLocation{number: i + 1}, ctx, 0); err != nil {
+			if err := check.compileStepNode(node, stepLocation{number: i + 1, source: Source{Library: def.library}}, ctx, 0); err != nil {
 				return fmt.Errorf("function %q: %w", name, err)
 			}
 		}
@@ -504,7 +522,25 @@ func actionKeys(fields []mappingField, v Vocabulary) []string {
 	return keys
 }
 
+type mappingError struct {
+	error
+	step Step
+}
+
+func (e *mappingError) Unwrap() error { return e.error }
+
 func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *callContext, depth int) error {
+	loc.source.Line = node.Line
+	err := c.compileMapping(node, loc, current, depth)
+	if err != nil {
+		if _, ok := err.(*mappingError); !ok {
+			return &mappingError{err, Step{Source: loc.source, Origin: loc.String()}}
+		}
+	}
+	return err
+}
+
+func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *callContext, depth int) error {
 	context := loc.String()
 	fields, err := mappingFields(node, context)
 	if err != nil {
@@ -555,11 +591,11 @@ func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *c
 		return err
 	}
 	if foundInspect {
-		step := Step{Action: "inspect"}
+		step := Step{Source: loc.source, Action: "inspect"}
 		if len(loc.frames) > 0 {
 			step.Origin = context
 		}
-		return c.addStep(step)
+		return c.addStep(step, loc)
 	}
 	actions := actionKeys(fields, c.v)
 	if len(actions) == 0 {
@@ -575,6 +611,7 @@ func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *c
 	act := c.v[action]
 	fieldsOut := make(map[string]string)
 	step := Step{
+		Source: loc.source,
 		Action: action,
 		Fields: fieldsOut,
 		Within: c.limits.DefaultWithin,
@@ -697,7 +734,7 @@ func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *c
 	step.Capture = capture
 	step.Compare = compare
 	step.Limit = limit
-	if err := c.addStep(step); err != nil {
+	if err := c.addStep(step, loc); err != nil {
 		return err
 	}
 	if capture != "" {
@@ -706,12 +743,15 @@ func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *c
 	return nil
 }
 
-func (c *compiler) addStep(step Step) error {
+func (c *compiler) addStep(step Step, loc stepLocation) error {
 	if c.template != nil {
 		return nil
 	}
 	if len(c.steps) >= maxExpandedSteps {
 		return fmt.Errorf("scenariotest: expanded steps exceed %d", maxExpandedSteps)
+	}
+	for _, frame := range loc.frames {
+		step.Calls = append(step.Calls, frame.Call)
 	}
 	c.steps = append(c.steps, step)
 	return nil
@@ -733,8 +773,9 @@ func (c *compiler) expandFunction(fn *functionDef, args map[string]string, callL
 	}
 	base := append([]callFrame(nil), callLoc.frames...)
 	for i, node := range fn.body.Content {
-		frames := append(append([]callFrame(nil), base...), callFrame{name: fn.name, body: i + 1})
-		child := stepLocation{number: callLoc.number, frames: frames}
+		call := Call{Name: fn.name, Args: args, Source: callLoc.source}
+		frames := append(append([]callFrame(nil), base...), callFrame{Call: call, body: i + 1})
+		child := stepLocation{number: callLoc.number, frames: frames, source: Source{Library: fn.library}}
 		if err := c.compileStepNode(node, child, current, nextDepth); err != nil {
 			return err
 		}

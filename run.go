@@ -22,9 +22,24 @@ func Run(ctx context.Context, d Driver, v Vocabulary, document []byte, libraries
 
 // Run executes a document under these limits, including all library calls.
 func (l Limits) Run(ctx context.Context, d Driver, v Vocabulary, document []byte, libraries ...[]byte) (string, error) {
-	steps, err := l.Compile(v, document, libraries...)
+	return Runner{Limits: l}.Run(ctx, d, v, document, libraries...)
+}
+
+// Runner configures a run. Its zero value behaves like the package Run.
+type Runner struct {
+	Limits Limits
+	Trace  Trace
+}
+
+// Run traces compilation and execution as one interval containing child
+// steps. A rejected document has no step intervals. Failures are *Failure.
+func (r Runner) Run(ctx context.Context, d Driver, v Vocabulary, document []byte, libraries ...[]byte) (string, error) {
+	ctx, run := r.Trace.start(ctx, 0, "")
+	steps, err := r.Limits.Compile(v, document, libraries...)
 	if err != nil {
+		f := err.(*Failure)
+		f.Event = run.finish(InvalidDocument, Result(*f)).Event
 		return "", err
 	}
-	return execute(ctx, d, v, steps)
+	return r.execute(ctx, d, v, steps, run)
 }

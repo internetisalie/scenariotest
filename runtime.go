@@ -15,40 +15,73 @@ const (
 	realRetryDelay = time.Millisecond
 )
 
-// execute runs already compiled steps. It resolves references to earlier
-// captures, validates the resolved step, and runs it against d.
-func execute(ctx context.Context, d Driver, v Vocabulary, steps []Step) (string, error) {
+func (r Runner) execute(ctx context.Context, d Driver, v Vocabulary, steps []Step, run *interval) (string, error) {
 	var output []string
 	captures := make(map[string]string)
-	for i := range steps {
-		step := steps[i]
-		number := i + 1
-		if err := ctx.Err(); err != nil {
-			return "", fmt.Errorf("step %d (%s): %w", number, describeStep(step), err)
+	for i, step := range steps {
+		stepCtx, span := r.Trace.start(ctx, i+1, step.Action)
+		s := execution{interval: span, step: step}
+		value, kind, err := s.perform(stepCtx, d, v, captures)
+		run.Attempts += span.Attempts
+		run.Advanced += span.Advanced
+		if err != nil {
+			result := span.finish(kind, s.failure(d, kind, err))
+			f := (*Failure)(&result)
+			run.finish(kind, Result{Err: f})
+			return "", f
 		}
+		result := Result{Step: s.step, Last: s.last, Difference: s.difference}
 		if step.Action == "inspect" {
-			output = append(output, d.Dump())
-			continue
+			result.Output = value
+			output = append(output, value)
 		}
-		if step.Action == "difference" {
-			if err := step.checkDifference(captures); err != nil {
-				return "", stepFailure(d, number, step, err)
-			}
-			continue
-		}
-		resolved, err := prepareStep(number, step, v, captures)
-		if err != nil {
-			return "", err
-		}
-		value, err := runStep(ctx, d, number, resolved)
-		if err != nil {
-			return "", err
-		}
-		if resolved.Capture != "" {
-			captures[resolved.Capture] = value
+		span.finish("", result)
+		if step.Capture != "" {
+			captures[step.Capture] = value
 		}
 	}
+	run.finish("", Result{})
 	return strings.Join(output, "\n"), nil
+}
+
+type execution struct {
+	*interval
+	step       Step
+	last       *Observation
+	difference *Difference
+}
+
+func interrupted(err error) (string, Kind, error) {
+	if err == context.DeadlineExceeded {
+		return "", Deadline, err
+	}
+	return "", Canceled, err
+}
+
+func (s *execution) perform(ctx context.Context, d Driver, v Vocabulary, captures map[string]string) (string, Kind, error) {
+	if err := ctx.Err(); err != nil {
+		return interrupted(err)
+	}
+	switch s.Action {
+	case "inspect":
+		value := d.Dump()
+		if err := ctx.Err(); err != nil {
+			return interrupted(err)
+		}
+		return value, "", nil
+	case "difference":
+		s.difference = s.step.operands(captures)
+		if err := s.step.checkDifference(s.difference); err != nil {
+			return "", DifferenceError, err
+		}
+		return "", "", nil
+	}
+	resolved, err := prepareStep(s.Number, s.step, v, captures)
+	if err != nil {
+		return "", InvalidStep, err
+	}
+	s.step = resolved
+	return s.runStep(ctx, d, v[s.Action].Observe)
 }
 
 func prepareStep(number int, step Step, v Vocabulary, captures map[string]string) (Step, error) {
@@ -120,7 +153,8 @@ func prepareStep(number int, step Step, v Vocabulary, captures map[string]string
 	return resolved, nil
 }
 
-func runStep(ctx context.Context, d Driver, number int, step Step) (string, error) {
+func (s *execution) runStep(ctx context.Context, d Driver, observe bool) (string, Kind, error) {
+	step := s.step
 	within := step.Within
 	if within <= 0 {
 		within = time.Second
@@ -132,54 +166,61 @@ func runStep(ctx context.Context, d Driver, number int, step Step) (string, erro
 		stepCtx, cancel = context.WithTimeout(ctx, within)
 		defer cancel()
 	}
-	var elapsed time.Duration
-	var lastGot string
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", stepFailure(d, number, step, err)
+			return interrupted(err)
 		}
 		if expired(stepCtx, virtual) {
-			return "", timeoutFailure(d, number, step, within, lastGot)
+			return "", Timeout, context.DeadlineExceeded
 		}
+		s.Attempts++
 		ready, value, err := d.Try(stepCtx, step)
+		var sample *Observation
+		now := time.Now().UTC()
+		if observe && err == nil && (ready || value != "") {
+			sample = &Observation{Value: value, At: now}
+			s.last = sample
+		}
+		if s.hooks.Attempt != nil {
+			s.hooks.Attempt(Attempt{Number: s.Attempts, At: now, Advanced: s.Advanced, Ready: ready, Observation: sample, Err: err})
+		}
 		if err := ctx.Err(); err != nil {
-			return "", stepFailure(d, number, step, err)
+			return interrupted(err)
 		}
 		if expired(stepCtx, virtual) {
-			return "", timeoutFailure(d, number, step, within, lastGot)
+			return "", Timeout, context.DeadlineExceeded
 		}
 		if err != nil {
-			return "", stepFailure(d, number, step, err)
+			return "", DriverError, err
 		}
 		if ready {
-			lastGot = value
 			if step.Compare == "" {
-				return value, nil
+				return value, "", nil
 			}
 			ok, err := compareObservation(step.Compare, step.Limit, value)
 			if err != nil {
-				return "", observationFailure(d, number, step, value, err)
+				return "", InvalidValue, err
 			}
 			if ok {
-				return value, nil
+				return value, "", nil
 			}
 		}
 		if virtual {
-			if elapsed >= within {
-				return "", timeoutFailure(d, number, step, within, lastGot)
+			if s.Advanced >= within {
+				return "", Timeout, context.DeadlineExceeded
 			}
-			advance := min(virtualAdvance, within-elapsed)
+			advance := min(virtualAdvance, within-s.Advanced)
 			sim.Advance(advance)
-			elapsed += advance
+			s.Advanced += advance
 		} else if waiter, ok := d.(Waiter); ok {
 			if err := waiter.Wait(stepCtx); err != nil {
 				if parentErr := ctx.Err(); parentErr != nil {
-					return "", stepFailure(d, number, step, parentErr)
+					return interrupted(parentErr)
 				}
 				if stepCtx.Err() != nil {
-					return "", timeoutFailure(d, number, step, within, lastGot)
+					return "", Timeout, context.DeadlineExceeded
 				}
-				return "", stepFailure(d, number, step, err)
+				return "", WaitError, err
 			}
 		} else {
 			select {
@@ -252,20 +293,33 @@ func excerpt(d Driver) string {
 	return tree
 }
 
-func stepFailure(d Driver, number int, step Step, err error) error {
-	return fmt.Errorf("step %d (%s): %w\ntree:\n%s", number, describeStep(step), err, excerpt(d))
-}
-
-func observationFailure(d Driver, number int, step Step, got string, err error) error {
-	return fmt.Errorf("step %d (%s): got %q, want %s %q: %w\ntree:\n%s",
-		number, describeStep(step), got, step.Compare, step.Limit, err, excerpt(d))
-}
-
-func timeoutFailure(d Driver, number int, step Step, within time.Duration, got string) error {
-	if step.Compare != "" {
-		return fmt.Errorf("step %d (%s): timed out after %s: got %q, want %s %q: %w\ntree:\n%s",
-			number, describeStep(step), within, got, step.Compare, step.Limit, context.DeadlineExceeded, excerpt(d))
+func (s *execution) failure(d Driver, kind Kind, err error) Result {
+	f := Result{Step: s.step, Last: s.last, Difference: s.difference, Err: err}
+	if kind == InvalidStep {
+		return f // prepareStep already included the location; no dispatch
 	}
-	return fmt.Errorf("step %d (%s): timed out after %s: %w\ntree:\n%s",
-		number, describeStep(step), within, context.DeadlineExceeded, excerpt(d))
+	var detail string
+	if kind == Timeout {
+		detail = fmt.Sprintf("timed out after %s: ", s.step.Within)
+	}
+	if s.step.Compare != "" && (kind == Timeout || kind == InvalidValue) {
+		got := "no observation"
+		if s.last != nil {
+			got = fmt.Sprintf("got %q", s.last.Value)
+		}
+		detail += fmt.Sprintf("%s, want %s %q: ", got, s.step.Compare, s.step.Limit)
+	}
+	var extra string
+	if s.Attempts > 0 || kind == DifferenceError || kind == Timeout {
+		if a, ok := d.(Annotator); ok {
+			f.Note = a.FailureNote(s.step)
+			if f.Note != "" {
+				extra = "\nnote: " + f.Note
+			}
+		}
+		f.State = excerpt(d)
+		extra += "\ntree:\n" + f.State
+	}
+	f.Err = fmt.Errorf("step %d (%s): %s%w%s", s.Number, describeStep(s.step), detail, err, extra)
+	return f
 }

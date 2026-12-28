@@ -15,7 +15,7 @@ func (c *compiler) difference(node *yaml.Node, loc stepLocation, current *callCo
 	if err != nil {
 		return err
 	}
-	s := Step{Action: "difference", Refs: make(map[string]string)}
+	s := Step{Source: loc.source, Action: "difference", Refs: make(map[string]string)}
 	if len(loc.frames) > 0 {
 		s.Origin = loc.String()
 	}
@@ -55,19 +55,27 @@ func (c *compiler) difference(node *yaml.Node, loc stepLocation, current *callCo
 			return fmt.Errorf("%s: capture %q is not available before use", where, name)
 		}
 	}
-	return c.addStep(s)
+	return c.addStep(s, loc)
 }
 
-func (s Step) checkDifference(captures map[string]string) error {
+func (s Step) operands(captures map[string]string) *Difference {
+	want := s.Limit
+	if name, ok := s.Refs["equals"]; ok {
+		want = captures[name]
+	}
+	return &Difference{From: captures[s.Refs["from"]], To: captures[s.Refs["to"]], Expected: want}
+}
+
+func (s Step) checkDifference(values *Difference) error {
 	var from, to, want big.Rat
 	for _, op := range []struct {
-		key string
-		dst *big.Rat
-	}{{"from", &from}, {"to", &to}, {"equals", &want}} {
-		text := s.Limit
+		key  string
+		text string
+		dst  *big.Rat
+	}{{"from", values.From, &from}, {"to", values.To, &to}, {"equals", values.Expected, &want}} {
+		text := op.text
 		label := op.key
 		if name, ok := s.Refs[op.key]; ok {
-			text = captures[name]
 			label = fmt.Sprintf("capture %q", name)
 		}
 		if !decimal(text) {
@@ -77,7 +85,7 @@ func (s Step) checkDifference(captures map[string]string) error {
 	}
 	got := new(big.Rat).Sub(&to, &from)
 	if got.Cmp(&want) != 0 {
-		return fmt.Errorf("got %s - %s = %s, want %s", captures[s.Refs["to"]], captures[s.Refs["from"]], got.RatString(), want.RatString())
+		return fmt.Errorf("got %s - %s = %s, want %s", values.To, values.From, got.RatString(), values.Expected)
 	}
 	return nil
 }

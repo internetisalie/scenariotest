@@ -39,11 +39,20 @@ func (f Field) Validate(value string) error {
 	return nil
 }
 
+// Call identifies a function invocation and its resolved string arguments.
+type Call struct {
+	Name   string
+	Args   map[string]string
+	Source Source
+}
+
 // Step is one expanded command. Refs maps a field name (or the verb for
 // its target) to a previous capture, resolved before calling the driver.
 // For the built-in difference step, Refs names the from and to captures
 // and optionally the equals capture. Otherwise Limit holds the literal.
 type Step struct {
+	Calls          []Call // outermost first; treat calls and argument maps as read-only
+	Source         Source
 	Action, Target string
 	Fields         map[string]string
 	Within         time.Duration
@@ -56,6 +65,7 @@ type Step struct {
 // Driver methods run serially. Try may return ready=false ONLY when it has
 // sent no input and can safely be retried. A refusal is a terminal error.
 // A ready observation supplies its value, which may be the empty string.
+// A pending observation may supply a nonempty sample for diagnostics.
 type Driver interface {
 	Try(context.Context, Step) (ready bool, value string, err error)
 	Dump() string

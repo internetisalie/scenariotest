@@ -9,6 +9,12 @@ import (
 	"time"
 )
 
+// Exercise already compiled steps, including malformed inputs.
+func execute(ctx context.Context, d Driver, v Vocabulary, steps []Step) (string, error) {
+	ctx, run := Trace(nil).start(ctx, 0, "")
+	return Runner{}.execute(ctx, d, v, steps, run)
+}
+
 type runtimeDriver struct {
 	tries    []Step
 	contexts []context.Context

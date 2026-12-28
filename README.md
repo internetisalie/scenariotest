@@ -5,15 +5,14 @@ performs them and reports state. The runner expands reusable steps, waits
 for observations and explains where a scenario failed.
 
 **Status:** pre-1.0. The Go API, driver contract and YAML syntax can change.
-Pin a release when using the runner in CI. The next milestone,
-[v0.4.0](https://github.com/internetisalie/scenariotest/milestone/1),
-will explore structured failures and execution traces with independent
-drivers. A stability commitment will wait for experience across applications.
+Pin a release when using the runner in CI. Version 0.4 adds structured
+failures and optional tracing. Use keyed literals for `Step`, which now
+includes source locations and function calls.
 
 Use Go 1.26.6 or newer:
 
 ```sh
-go get code.internetisalie.net/scenariotest
+go get code.internetisalie.net/scenariotest@v0.4.0
 ```
 
 Start with the [counter driver](example_test.go). Run `go test -run ExampleRun`
@@ -147,6 +146,57 @@ Run that suite explicitly with `GOWORK=off go -C tests/scenarios test ./...`
 in CI. Importing the runner from an application's `_test.go` file still
 adds it to that application's module graph.
 
-The runner exports no logs, traces or metrics. The caller controls where
-results go. Errors can include targets, field values and driver state; keep
-sensitive data out of these and redact `Dump` as needed.
+### What failed?
+
+`Compile` and `Run` return `*scenariotest.Failure` on error. The usual
+`errors.Is` checks for driver errors, cancellation and deadlines still work.
+
+```go
+var f *scenariotest.Failure
+if errors.As(err, &f) {
+    fmt.Printf("%s at step %d, library %d line %d, %d attempts\n",
+        f.Kind, f.Number, f.Step.Source.Library, f.Step.Source.Line, f.Attempts)
+    if f.Last != nil {
+        fmt.Printf("last observation %q at %s\n", f.Last.Value, f.Last.At)
+    }
+}
+```
+
+`Number` counts expanded steps. Zero means preflight. Source library zero
+means the scenario itself. Line zero means there was no identifiable step
+mapping. `Step.Calls` preserves the outermost call first, including the
+resolved arguments. `Timeout` means the step exhausted its budget; `Deadline`
+and `Canceled` identify the caller's context. A refusal from `Try` or an
+error from `Wait` retains its own category and cause.
+
+`Last` is nil until a sample arrives. A ready observation can be empty.
+A pending observation can return a nonempty sample; an empty pending reply
+leaves the previous sample intact. `Difference` holds the original `From`,
+`To` and `Expected` strings. `State` holds the driver excerpt. Implement
+`FailureNote(Step) string` on the driver to add context after a failed
+operation, for example the number of unrelated updates it saw.
+
+### Tracing
+
+The core emits nothing by default. For one summary per completed step and
+one for the run, including preflight failures:
+
+```go
+r := scenariotest.Runner{Trace: scenariotest.OnFinish(func(e scenariotest.Event) {
+    fmt.Printf("%d %s %s %d tries %s\n", e.Number, e.Action, e.Kind, e.Attempts, e.Elapsed)
+})}
+output, err := r.Run(ctx, driver, verbs, document)
+```
+
+`Started` and `Ended` are UTC. `Elapsed` measures wall duration using Go's
+monotonic clock; `Advanced` measures simulated time. `Attempts` counts
+`Try` calls, including the first. Built-ins issue no `Try` calls.
+
+For a searchable trace, use the separate [OpenTelemetry adapter](otelscenario)
+or implement `Trace`. The hook starts a run before compilation and a child
+for every expanded step. It passes the child context to `Try` and `Wait`.
+`Hooks.Attempt` streams individual responses; `Hooks.Finish` receives the
+full `Result`. Hooks run inline: return promptly, retain cancellation,
+and treat the supplied data as read-only. Results, local errors and `Serve`
+replies can include all input values and driver state. The host chooses
+which signals to collect and where they go.
