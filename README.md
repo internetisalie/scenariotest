@@ -70,6 +70,27 @@ decimal point, up to 128 characters. A leading minus is allowed. Integers
 above the exact range of floating point still compare exactly. On mismatch
 the executor retries the observation until it succeeds or times out.
 
+Use `difference` to check two completed observations against a decimal
+literal or another capture. For example, verify the exact amount credited:
+
+```yaml
+steps:
+  - balance: account
+    capture: opening
+  - deposit: account
+  - receipt: account
+    capture: amount
+  - settled.balance: account
+    capture: closing
+  - difference: {from: opening, to: closing, equals: {use: amount}}
+```
+
+`from` and `to` name existing captures. This step asserts `to - from`
+exactly once, without rounding. The driver should report `settled.balance`
+as ready only after the deposit has cleared. The runner rejects missing
+references before any input and checks the observed decimal values at run
+time. `difference` is a reserved name as of v0.3.
+
 ## Host contract
 
 Call `scenariotest.Run(ctx, driver, vocabulary, document, libraries...)`.
@@ -87,6 +108,18 @@ to consume a pending update or wait on a subscription. Otherwise the executor
 uses a timer. Implement `Advance` for simulated time. The default per-step
 deadline is 1 second; `within` accepts a positive duration up to 5 seconds.
 The host owns the overall context deadline and all external connections.
+
+For slower targets, set limits on the host. For example:
+
+```go
+limits := scenariotest.Limits{DefaultWithin: 2 * time.Second, MaxWithin: 30 * time.Second}
+output, err := limits.Run(ctx, driver, verbs, document, libraries...)
+```
+
+`limits.Compile` applies the same rules to every step, including nested
+library calls. A zero maximum selects five seconds. A zero default selects
+one second or the maximum, whichever is shorter. Negative durations and
+defaults above the maximum fail preflight.
 
 ## Interactive use
 

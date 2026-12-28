@@ -20,20 +20,21 @@ const (
 )
 
 var reservedNames = map[string]bool{
-	"steps":     true,
-	"functions": true,
-	"params":    true,
-	"call":      true,
-	"with":      true,
-	"arg":       true,
-	"use":       true,
-	"within":    true,
-	"inspect":   true,
-	"capture":   true,
-	"gt":        true,
-	"ge":        true,
-	"lt":        true,
-	"le":        true,
+	"steps":      true,
+	"functions":  true,
+	"params":     true,
+	"call":       true,
+	"with":       true,
+	"arg":        true,
+	"use":        true,
+	"within":     true,
+	"inspect":    true,
+	"difference": true,
+	"capture":    true,
+	"gt":         true,
+	"ge":         true,
+	"lt":         true,
+	"le":         true,
 }
 
 var comparisonNames = map[string]bool{
@@ -81,6 +82,7 @@ func (l stepLocation) String() string {
 }
 
 type compiler struct {
+	limits   Limits
 	v        Vocabulary
 	defs     map[string]*functionDef
 	steps    []Step
@@ -93,6 +95,20 @@ type compiler struct {
 // Compile validates and expands one scenario document with optional
 // functions-only libraries. It performs no I/O and touches no driver.
 func Compile(v Vocabulary, document []byte, libraries ...[]byte) ([]Step, error) {
+	return Limits{}.Compile(v, document, libraries...)
+}
+
+// Compile applies the same step deadlines as Limits.Run without dispatching.
+func (l Limits) Compile(v Vocabulary, document []byte, libraries ...[]byte) ([]Step, error) {
+	if l.MaxWithin == 0 {
+		l.MaxWithin = maxWithin
+	}
+	if l.DefaultWithin == 0 {
+		l.DefaultWithin = min(defaultWithin, l.MaxWithin)
+	}
+	if l.MaxWithin < 0 || l.DefaultWithin < 0 || l.DefaultWithin > l.MaxWithin {
+		return nil, fmt.Errorf("scenariotest: invalid step limits: default %s, maximum %s", l.DefaultWithin, l.MaxWithin)
+	}
 	for verb, action := range v {
 		if strings.TrimSpace(verb) == "" || reservedNames[verb] {
 			return nil, fmt.Errorf("scenariotest: invalid or reserved action %q", verb)
@@ -153,10 +169,11 @@ func Compile(v Vocabulary, document []byte, libraries ...[]byte) ([]Step, error)
 			return nil, err
 		}
 	}
-	if err := validateDefinitions(v, defs); err != nil {
+	if err := l.validateDefinitions(v, defs); err != nil {
 		return nil, err
 	}
 	c := &compiler{
+		limits:   l,
 		v:        v,
 		defs:     defs,
 		captures: make(map[string]bool),
@@ -389,11 +406,11 @@ func sortedDefNames(defs map[string]*functionDef) []string {
 	return names
 }
 
-func validateDefinitions(v Vocabulary, defs map[string]*functionDef) error {
+func (l Limits) validateDefinitions(v Vocabulary, defs map[string]*functionDef) error {
 	for _, name := range sortedDefNames(defs) {
 		def := defs[name]
 		def.calls = make(map[string]bool)
-		check := compiler{v: v, defs: defs, template: def, captures: make(map[string]bool)}
+		check := compiler{limits: l, v: v, defs: defs, template: def, captures: make(map[string]bool)}
 		ctx := &callContext{params: def.paramSet, concrete: false}
 		for i, node := range def.body.Content {
 			if err := check.compileStepNode(node, stepLocation{number: i + 1}, ctx, 0); err != nil {
@@ -496,6 +513,9 @@ func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *c
 	if len(fields) == 0 {
 		return fmt.Errorf("%s: empty step", context)
 	}
+	if len(fields) == 1 && fields[0].key == "difference" {
+		return c.difference(fields[0].value, loc, current)
+	}
 	if containsField(fields, "call") {
 		var callField, withField *yaml.Node
 		for _, field := range fields {
@@ -557,7 +577,7 @@ func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *c
 	step := Step{
 		Action: action,
 		Fields: fieldsOut,
-		Within: defaultWithin,
+		Within: c.limits.DefaultWithin,
 	}
 	if len(loc.frames) > 0 {
 		step.Origin = context
@@ -588,7 +608,7 @@ func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *c
 				step.Target = value
 			}
 		case "within":
-			duration, symbolic, err := resolveWithin(field.value, fieldContext, current)
+			duration, symbolic, err := c.limits.resolveWithin(field.value, fieldContext, current)
 			if err != nil {
 				return err
 			}
@@ -849,7 +869,7 @@ func resolveCallArg(node *yaml.Node, context string, current *callContext) (stri
 	return node.Value, false, nil
 }
 
-func resolveWithin(node *yaml.Node, context string, current *callContext) (time.Duration, bool, error) {
+func (l Limits) resolveWithin(node *yaml.Node, context string, current *callContext) (time.Duration, bool, error) {
 	kind, name, ok, err := wholeRef(node, context)
 	if err != nil {
 		return 0, false, err
@@ -865,23 +885,23 @@ func resolveWithin(node *yaml.Node, context string, current *callContext) (time.
 		if symbolic {
 			return 0, true, nil
 		}
-		duration, err := parseWithinDuration(value, context)
+		duration, err := l.parseWithinDuration(value, context)
 		return duration, false, err
 	}
 	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
 		return 0, false, fmt.Errorf("%s: within must be a duration string", context)
 	}
-	duration, err := parseWithinDuration(node.Value, context)
+	duration, err := l.parseWithinDuration(node.Value, context)
 	return duration, false, err
 }
 
-func parseWithinDuration(value, context string) (time.Duration, error) {
+func (l Limits) parseWithinDuration(value, context string) (time.Duration, error) {
 	duration, err := time.ParseDuration(value)
 	if err != nil {
 		return 0, fmt.Errorf("%s: invalid within duration %q: %w", context, value, err)
 	}
-	if duration <= 0 || duration > maxWithin {
-		return 0, fmt.Errorf("%s: within must be greater than 0 and at most %s", context, maxWithin)
+	if duration <= 0 || duration > l.MaxWithin {
+		return 0, fmt.Errorf("%s: within must be greater than 0 and at most %s", context, l.MaxWithin)
 	}
 	return duration, nil
 }

@@ -30,6 +30,12 @@ func execute(ctx context.Context, d Driver, v Vocabulary, steps []Step) (string,
 			output = append(output, d.Dump())
 			continue
 		}
+		if step.Action == "difference" {
+			if err := step.checkDifference(captures); err != nil {
+				return "", stepFailure(d, number, step, err)
+			}
+			continue
+		}
 		resolved, err := prepareStep(number, step, v, captures)
 		if err != nil {
 			return "", err
@@ -223,6 +229,9 @@ func compareObservation(op, limit, got string) (bool, error) {
 
 func describeStep(step Step) string {
 	description := fmt.Sprintf("%s %q", step.Action, step.Target)
+	if step.Action == "difference" {
+		description = fmt.Sprintf("difference %q - %q", step.Refs["to"], step.Refs["from"])
+	}
 	if step.Origin != "" {
 		description = step.Origin + ": " + description
 	}

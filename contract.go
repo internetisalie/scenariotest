@@ -41,6 +41,8 @@ func (f Field) Validate(value string) error {
 
 // Step is one expanded command. Refs maps a field name (or the verb for
 // its target) to a previous capture, resolved before calling the driver.
+// For the built-in difference step, Refs names the from and to captures
+// and optionally the equals capture. Otherwise Limit holds the literal.
 type Step struct {
 	Action, Target string
 	Fields         map[string]string
