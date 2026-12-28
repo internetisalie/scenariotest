@@ -4,6 +4,8 @@ Run YAML scenarios against a Go test driver. The host defines the actions,
 performs them and reports state. The runner expands reusable steps, waits
 for observations and explains where a scenario failed.
 
+Use Go 1.26.6 or newer:
+
 ```sh
 go get code.internetisalie.net/scenariotest
 ```
