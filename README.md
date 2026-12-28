@@ -4,6 +4,12 @@ Run YAML scenarios against a Go test driver. The host defines the actions,
 performs them and reports state. The runner expands reusable steps, waits
 for observations and explains where a scenario failed.
 
+**Status:** pre-1.0. The Go API, driver contract and YAML syntax can change.
+Pin a release when using the runner in CI. The next milestone,
+[v0.4.0](https://github.com/internetisalie/scenariotest/milestone/1),
+will explore structured failures and execution traces with independent
+drivers. A stability commitment will wait for experience across applications.
+
 Use Go 1.26.6 or newer:
 
 ```sh
