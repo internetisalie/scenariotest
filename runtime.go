@@ -17,11 +17,11 @@ const (
 
 func (r Runner) execute(ctx context.Context, d Driver, v Vocabulary, steps []Step, run *interval) (string, error) {
 	var output []string
-	captures := make(map[string]string)
+	values := make(map[slot]string)
 	for i, step := range steps {
 		stepCtx, span := r.Trace.start(ctx, i+1, step.Action)
 		s := execution{interval: span, step: step}
-		value, kind, err := s.perform(stepCtx, d, v, captures)
+		value, kind, err := s.perform(stepCtx, d, v, values)
 		run.Attempts += span.Attempts
 		run.Advanced += span.Advanced
 		if err != nil {
@@ -37,7 +37,7 @@ func (r Runner) execute(ctx context.Context, d Driver, v Vocabulary, steps []Ste
 		}
 		span.finish("", result)
 		if step.Capture != "" {
-			captures[step.Capture] = value
+			values[step.captureSlot(i+1)] = value
 		}
 	}
 	run.finish("", Result{})
@@ -58,7 +58,17 @@ func interrupted(err error) (string, Kind, error) {
 	return "", Canceled, err
 }
 
-func (s *execution) perform(ctx context.Context, d Driver, v Vocabulary, captures map[string]string) (string, Kind, error) {
+func (s *execution) perform(ctx context.Context, d Driver, v Vocabulary, values map[slot]string) (string, Kind, error) {
+	if len(s.step.callRefs) > 0 {
+		s.step.Calls = slices.Clone(s.step.Calls)
+		for i, refs := range s.step.callRefs {
+			args := maps.Clone(s.step.Calls[i].Args)
+			for key, src := range refs {
+				args[key] = values[src]
+			}
+			s.step.Calls[i].Args = args
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return interrupted(err)
 	}
@@ -70,21 +80,21 @@ func (s *execution) perform(ctx context.Context, d Driver, v Vocabulary, capture
 		}
 		return value, "", nil
 	case "difference":
-		s.difference = s.step.operands(captures)
+		s.difference = s.step.operands(values)
 		if err := s.step.checkDifference(s.difference); err != nil {
 			return "", DifferenceError, err
 		}
 		return "", "", nil
 	}
-	resolved, err := prepareStep(s.Number, s.step, v, captures)
+	resolved, err := prepareStep(s.Number, s.step, v, values)
 	if err != nil {
 		return "", InvalidStep, err
 	}
 	s.step = resolved
-	return s.runStep(ctx, d, v[s.Action].Observe)
+	return s.runStep(ctx, d, v[s.Action], values)
 }
 
-func prepareStep(number int, step Step, v Vocabulary, captures map[string]string) (Step, error) {
+func prepareStep(number int, step Step, v Vocabulary, values map[slot]string) (Step, error) {
 	resolved := step
 	resolved.Fields = maps.Clone(step.Fields)
 	resolved.Refs = maps.Clone(step.Refs)
@@ -95,12 +105,24 @@ func prepareStep(number int, step Step, v Vocabulary, captures map[string]string
 	if len(step.Refs) > 0 {
 		for _, key := range slices.Sorted(maps.Keys(step.Refs)) {
 			name := step.Refs[key]
-			value, found := captures[name]
+			value, found := values[step.source(key)]
 			if !found {
 				return Step{}, fmt.Errorf("step %d (%s): capture %q is not available", number, describeStep(step), name)
 			}
-			if key == step.Action {
+			switch key {
+			case step.Action:
 				resolved.Target = value
+				continue
+			case "within":
+				where := fmt.Sprintf("step %d (%s)", number, describeStep(resolved))
+				duration, err := (Limits{MaxWithin: step.maxWithin}).parseWithinDuration(value, where)
+				if err != nil {
+					return Step{}, err
+				}
+				resolved.Within = duration
+				continue
+			case step.Compare:
+				resolved.Limit = value
 				continue
 			}
 			if resolved.Fields == nil {
@@ -109,7 +131,7 @@ func prepareStep(number int, step Step, v Vocabulary, captures map[string]string
 			resolved.Fields[key] = value
 		}
 	}
-	if strings.TrimSpace(resolved.Target) == "" {
+	if !action.Named && strings.TrimSpace(resolved.Target) == "" {
 		return Step{}, fmt.Errorf("step %d (%s): target must be a nonempty string", number, describeStep(resolved))
 	}
 	for key, value := range resolved.Fields {
@@ -153,7 +175,7 @@ func prepareStep(number int, step Step, v Vocabulary, captures map[string]string
 	return resolved, nil
 }
 
-func (s *execution) runStep(ctx context.Context, d Driver, observe bool) (string, Kind, error) {
+func (s *execution) runStep(ctx context.Context, d Driver, action Action, values map[slot]string) (string, Kind, error) {
 	step := s.step
 	within := step.Within
 	if within <= 0 {
@@ -174,10 +196,18 @@ func (s *execution) runStep(ctx context.Context, d Driver, observe bool) (string
 			return "", Timeout, context.DeadlineExceeded
 		}
 		s.Attempts++
-		ready, value, err := d.Try(stepCtx, step)
+		var ready bool
+		var value string
+		var outputs map[string]string
+		var err error
+		if len(action.Outputs) != 0 {
+			ready, value, outputs, err = d.(OutputDriver).TryOutputs(stepCtx, step)
+		} else {
+			ready, value, err = d.Try(stepCtx, step)
+		}
 		var sample *Observation
 		now := time.Now().UTC()
-		if observe && err == nil && (ready || value != "") {
+		if action.Observe && err == nil && (ready || value != "") {
 			sample = &Observation{Value: value, At: now}
 			s.last = sample
 		}
@@ -193,17 +223,22 @@ func (s *execution) runStep(ctx context.Context, d Driver, observe bool) (string
 		if err != nil {
 			return "", DriverError, err
 		}
-		if ready {
-			if step.Compare == "" {
-				return value, "", nil
-			}
-			ok, err := compareObservation(step.Compare, step.Limit, value)
+		if ready && step.Compare != "" {
+			ready, err = compareObservation(step.Compare, step.Limit, value)
 			if err != nil {
 				return "", InvalidValue, err
 			}
-			if ok {
-				return value, "", nil
+		}
+		if ready {
+			for _, name := range action.Outputs {
+				if _, ok := outputs[name]; !ok {
+					return "", DriverError, fmt.Errorf("missing declared output %q", name)
+				}
 			}
+			for _, name := range action.Outputs {
+				values[slot{step: s.Number, name: name}] = outputs[name]
+			}
+			return value, "", nil
 		}
 		if virtual {
 			if s.Advanced >= within {
@@ -271,7 +306,14 @@ func compareObservation(op, limit, got string) (bool, error) {
 func describeStep(step Step) string {
 	description := fmt.Sprintf("%s %q", step.Action, step.Target)
 	if step.Action == "difference" {
-		description = fmt.Sprintf("difference %q - %q", step.Refs["to"], step.Refs["from"])
+		endpoint := func(key string) string {
+			if name, ok := step.Refs[key]; ok {
+				return name
+			}
+			return step.Fields[key]
+		}
+		description = fmt.Sprintf("difference %q - %q", endpoint("to"), endpoint("from"))
+		step.Fields = nil
 	}
 	if step.Origin != "" {
 		description = step.Origin + ": " + description

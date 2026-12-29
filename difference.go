@@ -3,67 +3,74 @@ package scenariotest
 import (
 	"fmt"
 	"math/big"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
-// The endpoints are capture names, just like the name in a capture field.
-// Check availability after expansion so a library can refer to caller captures.
-func (c *compiler) difference(node *yaml.Node, loc stepLocation, current *callContext) error {
+// Bare endpoints and legacy {arg: ...} name captures. Dollar references
+// supply the operand itself, including a literal passed as a parameter.
+func (c *compiler) difference(node *yaml.Node, loc stepLocation, current *scope) error {
 	where := loc.String() + ": difference"
 	fields, err := mappingFields(node, where)
 	if err != nil {
 		return err
 	}
-	s := Step{Source: loc.source, Action: "difference", Refs: make(map[string]string)}
+	s := Step{Source: loc.source, Action: "difference"}
 	if len(loc.frames) > 0 {
 		s.Origin = loc.String()
 	}
 	for _, f := range fields {
 		label := where + " " + f.key
+		var b binding
 		switch f.key {
 		case "from", "to":
-			name, symbolic, err := resolveCapture(f.value, label, current)
-			if err != nil {
-				return err
-			}
-			if !symbolic {
-				s.Refs[f.key] = name
-			}
-		case "equals":
-			kind, name, _, err := wholeRef(f.value, label)
-			if err != nil {
-				return err
-			}
-			if kind == "use" {
-				s.Refs[f.key] = name
+			if strings.HasPrefix(f.value.Value, "$") && !strings.HasPrefix(f.value.Value, "$$") {
+				b, err = current.number(f.value, label, false)
 			} else {
-				s.Limit, _, err = resolveComparison(f.value, label, current)
-				if err != nil {
-					return err
+				b, err = current.value(f.value, label, false)
+				if err == nil && !b.dynamic() {
+					b, err = current.capture(b.text, label)
 				}
 			}
+		case "equals":
+			b, err = current.number(f.value, label, true)
 		default:
 			return fmt.Errorf("%s: unknown field %q", where, f.key)
+		}
+		if err != nil {
+			return err
+		}
+		if b.dynamic() {
+			s.bind(f.key, b)
+		} else if f.key == "equals" {
+			s.Limit = b.text
+		} else {
+			if s.Fields == nil {
+				s.Fields = make(map[string]string)
+			}
+			s.Fields[f.key] = b.text
 		}
 	}
 	for _, key := range []string{"from", "to", "equals"} {
 		if !containsField(fields, key) {
 			return fmt.Errorf("%s: missing %q", where, key)
 		}
-		if name, ok := s.Refs[key]; ok && c.template == nil && !c.captures[name] {
-			return fmt.Errorf("%s: capture %q is not available before use", where, name)
-		}
 	}
 	return c.addStep(s, loc)
 }
 
-func (s Step) operands(captures map[string]string) *Difference {
-	want := s.Limit
-	if name, ok := s.Refs["equals"]; ok {
-		want = captures[name]
+func (s Step) operands(values map[slot]string) *Difference {
+	operand := func(key, literal string) string {
+		if _, ok := s.Refs[key]; ok {
+			return values[s.source(key)]
+		}
+		return literal
 	}
-	return &Difference{From: captures[s.Refs["from"]], To: captures[s.Refs["to"]], Expected: want}
+	return &Difference{
+		From: operand("from", s.Fields["from"]), To: operand("to", s.Fields["to"]),
+		Expected: operand("equals", s.Limit),
+	}
 }
 
 func (s Step) checkDifference(values *Difference) error {

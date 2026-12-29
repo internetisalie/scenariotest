@@ -9,8 +9,7 @@ import (
 	"time"
 )
 
-// Vocabulary specifies the available verbs. Each takes a nonempty string
-// target, optional within, and exactly the fields declared by its action.
+// Vocabulary specifies the available verbs and their arguments.
 type Vocabulary map[string]Action
 
 // Action describes a driver verb. The zero value accepts a target alone.
@@ -19,6 +18,11 @@ type Action struct {
 	// Observe permits capture and numeric comparisons. Only observations
 	// can be repeated after a successful Try.
 	Observe bool
+	// Named takes Fields as a mapping under the verb instead of taking
+	// a target and sibling fields.
+	Named bool
+	// Outputs names the strings returned by OutputDriver on success.
+	Outputs []string
 }
 
 // Field describes a string option on an action. Check must be safe to call
@@ -39,17 +43,17 @@ func (f Field) Validate(value string) error {
 	return nil
 }
 
-// Call identifies a function invocation and its resolved string arguments.
+// Call identifies a function invocation. Args contains static arguments at
+// compile time and all resolved arguments during execution.
 type Call struct {
 	Name   string
 	Args   map[string]string
 	Source Source
 }
 
-// Step is one expanded command. Refs maps a field name (or the verb for
-// its target) to a previous capture, resolved before calling the driver.
-// For the built-in difference step, Refs names the from and to captures
-// and optionally the equals capture. Otherwise Limit holds the literal.
+// Step is one expanded command. Refs maps dynamic operands (the verb for
+// a target) to captures or named outputs, resolved before driver dispatch.
+// For difference, literal endpoints are in Fields and literal equals in Limit.
 type Step struct {
 	Calls          []Call // outermost first; treat calls and argument maps as read-only
 	Source         Source
@@ -60,6 +64,10 @@ type Step struct {
 	Capture        string
 	Refs           map[string]string
 	Compare, Limit string // "gt", "ge", "lt", "le", or "" and decimal operand
+	sources        map[string]slot
+	callRefs       []map[string]slot
+	localCapture   bool
+	maxWithin      time.Duration
 }
 
 // Driver methods run serially. Try may return ready=false ONLY when it has
@@ -69,6 +77,13 @@ type Step struct {
 type Driver interface {
 	Try(context.Context, Step) (ready bool, value string, err error)
 	Dump() string
+}
+
+// OutputDriver is required for actions declaring Outputs. TryOutputs replaces
+// Try for those actions, with the same retry rules. The successful attempt
+// must supply every declared key, including keys with empty string values.
+type OutputDriver interface {
+	TryOutputs(context.Context, Step) (ready bool, value string, outputs map[string]string, err error)
 }
 
 // Simulated drivers advance virtual time instead of using real deadlines.

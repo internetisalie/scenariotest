@@ -23,6 +23,8 @@ var reservedNames = map[string]bool{
 	"steps":      true,
 	"functions":  true,
 	"params":     true,
+	"outputs":    true,
+	"id":         true,
 	"call":       true,
 	"with":       true,
 	"arg":        true,
@@ -50,6 +52,8 @@ type functionDef struct {
 	params   []string
 	paramSet map[string]bool
 	body     *yaml.Node
+	outputs  []mappingField
+	legacy   bool
 	calls    map[string]bool
 }
 
@@ -58,14 +62,9 @@ type mappingField struct {
 	value *yaml.Node
 }
 
-type callContext struct {
-	params   map[string]bool
-	values   map[string]string
-	concrete bool
-}
-
 type callFrame struct {
 	Call
+	refs map[string]slot
 	body int
 }
 
@@ -84,11 +83,10 @@ func (l stepLocation) String() string {
 }
 
 type compiler struct {
-	limits   Limits
-	v        Vocabulary
-	defs     map[string]*functionDef
-	steps    []Step
-	captures map[string]bool
+	limits Limits
+	v      Vocabulary
+	defs   map[string]*functionDef
+	steps  []Step
 	// When checking an unexpanded definition, collect edges instead of
 	// following calls. This validates unused functions with the same grammar.
 	template *functionDef
@@ -127,6 +125,13 @@ func (l Limits) compile(v Vocabulary, document []byte, libraries ...[]byte) ([]S
 	for verb, action := range v {
 		if strings.TrimSpace(verb) == "" || reservedNames[verb] {
 			return nil, fmt.Errorf("scenariotest: invalid or reserved action %q", verb)
+		}
+		seen := make(map[string]bool)
+		for _, name := range action.Outputs {
+			if !bindingName.MatchString(name) || seen[name] {
+				return nil, fmt.Errorf("scenariotest: action %q has invalid or duplicate output %q", verb, name)
+			}
+			seen[name] = true
 		}
 		for field := range action.Fields {
 			_, isVerb := v[field]
@@ -190,14 +195,10 @@ func (l Limits) compile(v Vocabulary, document []byte, libraries ...[]byte) ([]S
 	if err := l.validateDefinitions(v, defs); err != nil {
 		return nil, err
 	}
-	c := &compiler{
-		limits:   l,
-		v:        v,
-		defs:     defs,
-		captures: make(map[string]bool),
-	}
+	c := &compiler{limits: l, v: v, defs: defs}
+	rootScope := newScope(nil, make(map[string]binding))
 	if single {
-		if err := c.compileStepNode(root, stepLocation{number: 1}, nil, 0); err != nil {
+		if err := c.compileStepNode(root, stepLocation{number: 1}, rootScope, 0); err != nil {
 			return nil, err
 		}
 		return c.steps, nil
@@ -206,7 +207,7 @@ func (l Limits) compile(v Vocabulary, document []byte, libraries ...[]byte) ([]S
 		return nil, errors.New("scenariotest: steps must be a nonempty sequence")
 	}
 	for i, node := range stepsNode.Content {
-		if err := c.compileStepNode(node, stepLocation{number: i + 1}, nil, 0); err != nil {
+		if err := c.compileStepNode(node, stepLocation{number: i + 1}, rootScope, 0); err != nil {
 			return nil, err
 		}
 	}
@@ -378,6 +379,16 @@ func parseFunctionDef(name string, node *yaml.Node) (*functionDef, error) {
 				def.paramSet[pname] = true
 			}
 			hasParams = true
+		case "outputs":
+			def.outputs, err = mappingFields(field.value, context+": outputs")
+			if err != nil {
+				return nil, err
+			}
+			for _, out := range def.outputs {
+				if !bindingName.MatchString(out.key) {
+					return nil, fmt.Errorf("%s: invalid output name %q", context, out.key)
+				}
+			}
 		case "steps":
 			if field.value.Kind != yaml.SequenceNode || field.value.Tag != "!!seq" || len(field.value.Content) == 0 {
 				return nil, fmt.Errorf("%s: steps must be a nonempty sequence", context)
@@ -397,6 +408,7 @@ func parseFunctionDef(name string, node *yaml.Node) (*functionDef, error) {
 	if !hasSteps {
 		return nil, fmt.Errorf("%s: missing steps", context)
 	}
+	def.legacy = def.outputs == nil && !usesBindings(def.body)
 	return def, nil
 }
 
@@ -428,12 +440,20 @@ func (l Limits) validateDefinitions(v Vocabulary, defs map[string]*functionDef) 
 	for _, name := range sortedDefNames(defs) {
 		def := defs[name]
 		def.calls = make(map[string]bool)
-		check := compiler{limits: l, v: v, defs: defs, template: def, captures: make(map[string]bool)}
-		ctx := &callContext{params: def.paramSet, concrete: false}
+		check := compiler{limits: l, v: v, defs: defs, template: def}
+		args := make(map[string]binding)
+		for _, param := range def.params {
+			args[param] = symbolic
+		}
+		ctx := newScope(args, nil)
+		ctx.allowExternal = def.legacy
 		for i, node := range def.body.Content {
 			if err := check.compileStepNode(node, stepLocation{number: i + 1, source: Source{Library: def.library}}, ctx, 0); err != nil {
 				return fmt.Errorf("function %q: %w", name, err)
 			}
+		}
+		if _, err := ctx.outputs(def); err != nil {
+			return err
 		}
 	}
 	state := make(map[string]int)
@@ -529,7 +549,7 @@ type mappingError struct {
 
 func (e *mappingError) Unwrap() error { return e.error }
 
-func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *callContext, depth int) error {
+func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *scope, depth int) error {
 	loc.source.Line = node.Line
 	err := c.compileMapping(node, loc, current, depth)
 	if err != nil {
@@ -540,7 +560,7 @@ func (c *compiler) compileStepNode(node *yaml.Node, loc stepLocation, current *c
 	return err
 }
 
-func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *callContext, depth int) error {
+func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *scope, depth int) error {
 	context := loc.String()
 	fields, err := mappingFields(node, context)
 	if err != nil {
@@ -551,6 +571,32 @@ func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *ca
 	}
 	if len(fields) == 1 && fields[0].key == "difference" {
 		return c.difference(fields[0].value, loc, current)
+	}
+	foundInspect, err := checkInspect(fields, context)
+	if err != nil {
+		return err
+	}
+	if foundInspect {
+		step := Step{Source: loc.source, Action: "inspect"}
+		if len(loc.frames) > 0 {
+			step.Origin = context
+		}
+		return c.addStep(step, loc)
+	}
+	var id string
+	for i, field := range fields {
+		if field.key != "id" {
+			continue
+		}
+		id, err = nonemptyStringNode(field.value, context+": id")
+		if err != nil || !bindingName.MatchString(id) {
+			return fmt.Errorf("%s: invalid id %q", context, field.value.Value)
+		}
+		if _, exists := current.ids[id]; exists {
+			return fmt.Errorf("%s: duplicate id %q", context, id)
+		}
+		fields = append(fields[:i], fields[i+1:]...)
+		break
 	}
 	if containsField(fields, "call") {
 		var callField, withField *yaml.Node
@@ -576,7 +622,7 @@ func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *ca
 		if err != nil {
 			return err
 		}
-		return c.expandFunction(callee, args, loc, depth)
+		return c.expandFunction(callee, args, loc, depth, current, id)
 	}
 	if name, index := findFunctionField(fields, c.defs); index >= 0 {
 		callee := c.defs[name]
@@ -584,18 +630,7 @@ func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *ca
 		if err != nil {
 			return err
 		}
-		return c.expandFunction(callee, args, loc, depth)
-	}
-	foundInspect, err := checkInspect(fields, context)
-	if err != nil {
-		return err
-	}
-	if foundInspect {
-		step := Step{Source: loc.source, Action: "inspect"}
-		if len(loc.frames) > 0 {
-			step.Origin = context
-		}
-		return c.addStep(step, loc)
+		return c.expandFunction(callee, args, loc, depth, current, id)
 	}
 	actions := actionKeys(fields, c.v)
 	if len(actions) == 0 {
@@ -619,91 +654,110 @@ func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *ca
 	if len(loc.frames) > 0 {
 		step.Origin = context
 	}
-	var refs map[string]string
 	supplied := make(map[string]bool)
-	capture := ""
-	compare := ""
-	limit := ""
-	comparisons := 0
+	addField := func(field mappingField) error {
+		declared, ok := act.Fields[field.key]
+		if !ok {
+			return fmt.Errorf("%s: unknown field %q", context, field.key)
+		}
+		supplied[field.key] = true
+		where := context + ": " + field.key
+		b, err := current.value(field.value, where, true)
+		if err != nil {
+			return err
+		}
+		if b.dynamic() {
+			step.bind(field.key, b)
+		} else {
+			if err := declared.Validate(b.text); err != nil {
+				return fmt.Errorf("%s: %w", where, err)
+			}
+			fieldsOut[field.key] = b.text
+		}
+		return nil
+	}
 	for _, field := range fields {
 		fieldContext := context + ": " + field.key
 		switch field.key {
 		case action:
-			value, ref, symbolic, err := resolveTarget(field.value, fieldContext, current)
+			if act.Named {
+				args, err := mappingFields(field.value, fieldContext)
+				if err != nil {
+					return err
+				}
+				for _, arg := range args {
+					if err := addField(arg); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			b, err := current.value(field.value, fieldContext, true)
 			if err != nil {
 				return err
 			}
-			if symbolic {
-				continue
-			}
-			if ref != "" {
-				if refs == nil {
-					refs = make(map[string]string)
-				}
-				refs[action] = ref
+			if b.dynamic() {
+				step.bind(action, b)
+			} else if strings.TrimSpace(b.text) == "" {
+				return fmt.Errorf("%s must be a nonempty string", fieldContext)
 			} else {
-				step.Target = value
+				step.Target = b.text
 			}
 		case "within":
-			duration, symbolic, err := c.limits.resolveWithin(field.value, fieldContext, current)
+			b, err := current.value(field.value, fieldContext, false)
 			if err != nil {
 				return err
 			}
-			if symbolic {
-				continue
+			if b.dynamic() {
+				step.bind("within", b)
+				step.maxWithin = c.limits.MaxWithin
+			} else {
+				step.Within, err = c.limits.parseWithinDuration(b.text, fieldContext)
+				if err != nil {
+					return err
+				}
 			}
-			step.Within = duration
 		case "capture":
 			if !act.Observe {
 				return fmt.Errorf("%s: capture is only allowed for observations", context)
 			}
-			name, symbolic, err := resolveCapture(field.value, fieldContext, current)
+			b, err := current.value(field.value, fieldContext, false)
 			if err != nil {
 				return err
 			}
-			if symbolic {
+			if b == symbolic && c.template != nil {
 				continue
 			}
-			capture = name
+			if b.dynamic() || strings.TrimSpace(b.text) == "" {
+				return fmt.Errorf("%s must be a static nonempty string", fieldContext)
+			}
+			step.Capture = b.text
+			step.localCapture = current.legacy == nil
 		default:
 			if comparisonNames[field.key] {
 				if !act.Observe {
 					return fmt.Errorf("%s: %s is only allowed for observations", context, field.key)
 				}
-				comparisons++
-				if comparisons > 1 {
+				if step.Compare != "" {
 					return fmt.Errorf("%s: multiple comparisons", context)
 				}
-				value, symbolic, err := resolveComparison(field.value, fieldContext, current)
+				b, err := current.number(field.value, fieldContext, false)
 				if err != nil {
 					return err
 				}
-				if symbolic {
-					continue
+				step.Compare = field.key
+				if b.dynamic() {
+					step.bind(field.key, b)
+				} else {
+					step.Limit = b.text
 				}
-				compare = field.key
-				limit = value
 				continue
 			}
-			declared, ok := act.Fields[field.key]
-			if !ok {
-				return fmt.Errorf("%s: unknown field %q", context, field.key)
+			if act.Named {
+				return fmt.Errorf("%s: field %q must be inside %s", context, field.key, action)
 			}
-			supplied[field.key] = true
-			value, ref, symbolic, err := resolveField(field.value, fieldContext, current, declared)
-			if err != nil {
+			if err := addField(field); err != nil {
 				return err
-			}
-			if symbolic {
-				continue
-			}
-			if ref != "" {
-				if refs == nil {
-					refs = make(map[string]string)
-				}
-				refs[field.key] = ref
-			} else {
-				fieldsOut[field.key] = value
 			}
 		}
 	}
@@ -712,35 +766,28 @@ func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *ca
 			return fmt.Errorf("%s: missing required field %q", context, name)
 		}
 	}
-	if capture != "" {
-		if c.captures[capture] {
-			return fmt.Errorf("%s: duplicate capture %q", context, capture)
+	number := len(c.steps) + 1
+	if name := step.Capture; name != "" {
+		_, local := current.captures[name]
+		_, shared := current.legacy[name]
+		_, param := current.args[name]
+		if local || shared || (param && !current.allowExternal && step.localCapture) {
+			return fmt.Errorf("%s: duplicate capture %q", context, name)
+		}
+		b := binding{text: name, src: step.captureSlot(number)}
+		current.captures[name] = b
+		if current.legacy != nil {
+			current.legacy[name] = b
 		}
 	}
-	if refs != nil && c.template == nil {
-		keys := make([]string, 0, len(refs))
-		for key := range refs {
-			keys = append(keys, key)
+	if id != "" {
+		out := make(map[string]binding)
+		for _, name := range act.Outputs {
+			out[name] = binding{text: id + "." + name, src: slot{step: number, name: name}}
 		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			name := refs[key]
-			if !c.captures[name] {
-				return fmt.Errorf("%s: capture %q is not available before use", context, name)
-			}
-		}
-		step.Refs = refs
+		current.ids[id] = out
 	}
-	step.Capture = capture
-	step.Compare = compare
-	step.Limit = limit
-	if err := c.addStep(step, loc); err != nil {
-		return err
-	}
-	if capture != "" {
-		c.captures[capture] = true
-	}
-	return nil
+	return c.addStep(step, loc)
 }
 
 func (c *compiler) addStep(step Step, loc stepLocation) error {
@@ -750,190 +797,89 @@ func (c *compiler) addStep(step Step, loc stepLocation) error {
 	if len(c.steps) >= maxExpandedSteps {
 		return fmt.Errorf("scenariotest: expanded steps exceed %d", maxExpandedSteps)
 	}
-	for _, frame := range loc.frames {
+	for i, frame := range loc.frames {
 		step.Calls = append(step.Calls, frame.Call)
+		if len(frame.refs) > 0 {
+			if step.callRefs == nil {
+				step.callRefs = make([]map[string]slot, len(loc.frames))
+			}
+			step.callRefs[i] = frame.refs
+		}
 	}
 	c.steps = append(c.steps, step)
 	return nil
 }
 
-func (c *compiler) expandFunction(fn *functionDef, args map[string]string, callLoc stepLocation, depth int) error {
+func (c *compiler) expandFunction(fn *functionDef, args map[string]binding, callLoc stepLocation, depth int, caller *scope, id string) error {
 	if c.template != nil {
 		c.template.calls[fn.name] = true
+		if id != "" {
+			out := make(map[string]binding)
+			for _, field := range fn.outputs {
+				out[field.key] = symbolic
+			}
+			caller.ids[id] = out
+		}
 		return nil
 	}
 	if depth+1 > maxCallDepth {
 		return fmt.Errorf("%s: call %s: exceeds maximum call depth %d", callLoc.String(), fn.name, maxCallDepth)
 	}
 	nextDepth := depth + 1
-	current := &callContext{
-		params:   fn.paramSet,
-		values:   args,
-		concrete: true,
+	current := newScope(args, nil)
+	if fn.legacy && id == "" {
+		current.legacy = caller.legacy
 	}
-	base := append([]callFrame(nil), callLoc.frames...)
+	frame := callFrame{Call: Call{Name: fn.name, Args: make(map[string]string), Source: callLoc.source}}
+	for key, b := range args {
+		if b.dynamic() {
+			current.legacy = nil
+			if frame.refs == nil {
+				frame.refs = make(map[string]slot)
+			}
+			frame.refs[key] = b.src
+		} else {
+			frame.Args[key] = b.text
+		}
+	}
 	for i, node := range fn.body.Content {
-		call := Call{Name: fn.name, Args: args, Source: callLoc.source}
-		frames := append(append([]callFrame(nil), base...), callFrame{Call: call, body: i + 1})
+		frame.body = i + 1
+		frames := append(append([]callFrame(nil), callLoc.frames...), frame)
 		child := stepLocation{number: callLoc.number, frames: frames, source: Source{Library: fn.library}}
 		if err := c.compileStepNode(node, child, current, nextDepth); err != nil {
 			return err
 		}
 	}
+	out, err := current.outputs(fn)
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		caller.ids[id] = out
+	}
 	return nil
 }
 
-func wholeRef(node *yaml.Node, context string) (kind, name string, ok bool, err error) {
+func wholeRef(node *yaml.Node, context string) (kind, name string, err error) {
 	if node == nil || node.Kind != yaml.MappingNode || node.Tag != "!!map" {
-		return "", "", false, nil
+		return "", "", nil
 	}
 	fields, err := mappingFields(node, context)
 	if err != nil {
-		return "", "", false, err
+		return "", "", err
 	}
 	if len(fields) == 1 && (fields[0].key == "arg" || fields[0].key == "use") {
 		key := fields[0].key
 		value := fields[0].value
 		if value.Kind != yaml.ScalarNode || value.Tag != "!!str" || strings.TrimSpace(value.Value) == "" {
 			if key == "arg" {
-				return "", "", true, fmt.Errorf("%s: arg must name a parameter", context)
+				return "", "", fmt.Errorf("%s: arg must name a parameter", context)
 			}
-			return "", "", true, fmt.Errorf("%s: use must name a capture", context)
+			return "", "", fmt.Errorf("%s: use must name a capture", context)
 		}
-		return key, value.Value, true, nil
+		return key, value.Value, nil
 	}
-	return "", "", false, nil
-}
-
-func resolveArgValue(current *callContext, name, context string) (string, bool, error) {
-	if current == nil || !current.params[name] {
-		return "", false, fmt.Errorf("%s: unknown argument %q", context, name)
-	}
-	if !current.concrete {
-		return "", true, nil
-	}
-	value, ok := current.values[name]
-	if !ok {
-		return "", false, fmt.Errorf("%s: unknown argument %q", context, name)
-	}
-	return value, false, nil
-}
-
-func validateCaptureName(name, context string) error {
-	if strings.TrimSpace(name) == "" {
-		return fmt.Errorf("%s: capture name must be a nonempty string", context)
-	}
-	return nil
-}
-
-func resolveTarget(node *yaml.Node, context string, current *callContext) (string, string, bool, error) {
-	kind, name, ok, err := wholeRef(node, context)
-	if err != nil {
-		return "", "", false, err
-	}
-	if ok {
-		switch kind {
-		case "arg":
-			value, symbolic, err := resolveArgValue(current, name, context)
-			if err != nil {
-				return "", "", false, err
-			}
-			if symbolic {
-				return "", "", true, nil
-			}
-			if strings.TrimSpace(value) == "" {
-				return "", "", false, fmt.Errorf("%s must be a nonempty string", context)
-			}
-			return value, "", false, nil
-		case "use":
-			if err := validateCaptureName(name, context); err != nil {
-				return "", "", false, err
-			}
-			return "", name, false, nil
-		}
-	}
-	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" || strings.TrimSpace(node.Value) == "" {
-		return "", "", false, fmt.Errorf("%s must be a nonempty string", context)
-	}
-	return node.Value, "", false, nil
-}
-
-func resolveField(node *yaml.Node, context string, current *callContext, field Field) (string, string, bool, error) {
-	kind, name, ok, err := wholeRef(node, context)
-	if err != nil {
-		return "", "", false, err
-	}
-	if ok {
-		switch kind {
-		case "arg":
-			value, symbolic, err := resolveArgValue(current, name, context)
-			if err != nil {
-				return "", "", false, err
-			}
-			if symbolic {
-				return "", "", true, nil
-			}
-			if err := field.Validate(value); err != nil {
-				return "", "", false, fmt.Errorf("%s: %w", context, err)
-			}
-			return value, "", false, nil
-		case "use":
-			if err := validateCaptureName(name, context); err != nil {
-				return "", "", false, err
-			}
-			return "", name, false, nil
-		}
-	}
-	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
-		return "", "", false, fmt.Errorf("%s must be a string", context)
-	}
-	if err := field.Validate(node.Value); err != nil {
-		return "", "", false, fmt.Errorf("%s: %w", context, err)
-	}
-	return node.Value, "", false, nil
-}
-
-func resolveCallArg(node *yaml.Node, context string, current *callContext) (string, bool, error) {
-	kind, name, ok, err := wholeRef(node, context)
-	if err != nil {
-		return "", false, err
-	}
-	if ok {
-		if kind == "use" {
-			return "", false, fmt.Errorf("%s: use is only allowed for a target or field", context)
-		}
-		return resolveArgValue(current, name, context)
-	}
-	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
-		return "", false, fmt.Errorf("%s must be a string", context)
-	}
-	return node.Value, false, nil
-}
-
-func (l Limits) resolveWithin(node *yaml.Node, context string, current *callContext) (time.Duration, bool, error) {
-	kind, name, ok, err := wholeRef(node, context)
-	if err != nil {
-		return 0, false, err
-	}
-	if ok {
-		if kind == "use" {
-			return 0, false, fmt.Errorf("%s: within cannot use a capture", context)
-		}
-		value, symbolic, err := resolveArgValue(current, name, context)
-		if err != nil {
-			return 0, false, err
-		}
-		if symbolic {
-			return 0, true, nil
-		}
-		duration, err := l.parseWithinDuration(value, context)
-		return duration, false, err
-	}
-	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
-		return 0, false, fmt.Errorf("%s: within must be a duration string", context)
-	}
-	duration, err := l.parseWithinDuration(node.Value, context)
-	return duration, false, err
+	return "", "", nil
 }
 
 func (l Limits) parseWithinDuration(value, context string) (time.Duration, error) {
@@ -947,70 +893,8 @@ func (l Limits) parseWithinDuration(value, context string) (time.Duration, error
 	return duration, nil
 }
 
-func resolveCapture(node *yaml.Node, context string, current *callContext) (string, bool, error) {
-	kind, name, ok, err := wholeRef(node, context)
-	if err != nil {
-		return "", false, err
-	}
-	if ok {
-		if kind == "use" {
-			return "", false, fmt.Errorf("%s: capture cannot use a capture", context)
-		}
-		value, symbolic, err := resolveArgValue(current, name, context)
-		if err != nil {
-			return "", false, err
-		}
-		if symbolic {
-			return "", true, nil
-		}
-		if strings.TrimSpace(value) == "" {
-			return "", false, fmt.Errorf("%s must be a nonempty string", context)
-		}
-		return value, false, nil
-	}
-	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" || strings.TrimSpace(node.Value) == "" {
-		return "", false, fmt.Errorf("%s must be a nonempty string", context)
-	}
-	return node.Value, false, nil
-}
-
-func resolveComparison(node *yaml.Node, context string, current *callContext) (string, bool, error) {
-	kind, name, ok, err := wholeRef(node, context)
-	if err != nil {
-		return "", false, err
-	}
-	if ok {
-		if kind == "use" {
-			return "", false, fmt.Errorf("%s: comparison cannot use a capture", context)
-		}
-		value, symbolic, err := resolveArgValue(current, name, context)
-		if err != nil {
-			return "", false, err
-		}
-		if symbolic {
-			return "", true, nil
-		}
-		if !decimal(value) {
-			return "", false, fmt.Errorf("%s: comparison must be a decimal", context)
-		}
-		return value, false, nil
-	}
-	if node.Kind != yaml.ScalarNode {
-		return "", false, fmt.Errorf("%s: comparison must be a decimal", context)
-	}
-	switch node.Tag {
-	case "!!str", "!!int", "!!float":
-		if !decimal(node.Value) {
-			return "", false, fmt.Errorf("%s: comparison must be a decimal", context)
-		}
-		return node.Value, false, nil
-	default:
-		return "", false, fmt.Errorf("%s: comparison must be a decimal", context)
-	}
-}
-
-func parseCallArgs(callee *functionDef, legacy bool, node *yaml.Node, context string, current *callContext) (map[string]string, error) {
-	args := make(map[string]string, len(callee.params))
+func parseCallArgs(callee *functionDef, legacy bool, node *yaml.Node, context string, current *scope) (map[string]binding, error) {
+	args := make(map[string]binding, len(callee.params))
 	if node == nil && !legacy {
 		return nil, fmt.Errorf("%s: arguments must be a mapping", context)
 	}
@@ -1026,7 +910,7 @@ func parseCallArgs(callee *functionDef, legacy bool, node *yaml.Node, context st
 			if !callee.paramSet[arg.key] {
 				return nil, fmt.Errorf("%s: unknown argument %q", context, arg.key)
 			}
-			value, _, err := resolveCallArg(arg.value, context+": "+arg.key, current)
+			value, err := current.value(arg.value, context+": "+arg.key, false)
 			if err != nil {
 				return nil, err
 			}

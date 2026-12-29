@@ -2,6 +2,7 @@ package scenariotest
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -36,6 +37,14 @@ type Runner struct {
 func (r Runner) Run(ctx context.Context, d Driver, v Vocabulary, document []byte, libraries ...[]byte) (string, error) {
 	ctx, run := r.Trace.start(ctx, 0, "")
 	steps, err := r.Limits.Compile(v, document, libraries...)
+	if _, ok := d.(OutputDriver); err == nil && !ok {
+		for _, step := range steps {
+			if len(v[step.Action].Outputs) != 0 {
+				err = &Failure{Step: step, Err: fmt.Errorf("scenariotest: action %q requires an OutputDriver", step.Action)}
+				break
+			}
+		}
+	}
 	if err != nil {
 		f := err.(*Failure)
 		f.Event = run.finish(InvalidDocument, Result(*f)).Event
