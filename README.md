@@ -70,9 +70,11 @@ An unknown output, a reference to a later step or a duplicate step ID in
 one scope fails before the first driver operation.
 
 Use `$name` for a parameter or capture and `$id.output` for an earlier
-result. References occupy the entire value. There is no interpolation.
-Write `$$name` for the literal `$name`. Text returned by a driver is data
-and is never reinterpreted as a reference.
+result. Each part of a reference starts with an ASCII letter or underscore
+and continues with letters, digits, underscores or hyphens. References
+occupy the entire value. There is no interpolation. Double a leading dollar
+sign for literal text, even inside quotes: `$$name` gives `$name`. Text
+returned by a driver is never reinterpreted as a reference.
 
 Arguments can mix literals and bindings. Use a flow mapping as above or
 one field per line. For a function with `params: []`, pass `{}`. Quote
@@ -120,7 +122,9 @@ func (d *driver) TryOutputs(ctx context.Context, s scenariotest.Step) (bool, str
 
 The runner calls exactly one method per attempt: `TryOutputs` for a verb
 declaring outputs and `Try` for other verbs. The second return value is
-the usual observation string. The map supplies the declared outputs.
+the usual observation string. The map must supply every declared output on
+success, even when its value is empty. A missing key stops the run without
+replaying the operation.
 Actions that change state can also return named results, such as a sale
 receipt. The same rules on readiness and cancellation apply to both methods.
 
@@ -162,7 +166,17 @@ time. `difference` is a reserved name as of v0.3.
 
 The older `call`/`with`, `{arg: name}` and `{use: name}` forms and bare
 capture names in `difference.from` and `difference.to` remain available.
-Check existing literal dollar strings and uses of the new `id` key.
+Escape literal leading dollar signs. `id` is now reserved for step IDs:
+rename verbs, functions and sibling fields called `id`. A parameter,
+output or field inside a `Named` mapping can still be called `id`.
+
+A function has private captures if it declares `outputs` (even `{}`),
+uses a step ID or uses a dollar reference. Calling it with an ID or a
+dollar reference as an argument also isolates that invocation. Otherwise
+old-style calls in the top-level shared scope retain their shared captures
+for `{use: name}` and bare difference endpoints. `$name` only reads a
+parameter or capture from its own scope.
+
 When converting a function that shared captures with its caller, declare
 its outputs, give each call an ID and change the caller to use `$id.output`.
 

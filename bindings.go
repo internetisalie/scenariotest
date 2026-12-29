@@ -41,15 +41,16 @@ func newScope(args, legacy map[string]binding) *scope {
 	}
 }
 
-// Only sibling IDs introduce a scope. In particular, passing a parameter
-// called "id" in a nested v0.4 call must not change capture visibility.
-func usesBindings(body *yaml.Node) bool {
-	for _, step := range body.Content {
-		if step.Kind != yaml.MappingNode {
-			continue
-		}
-		for i := 0; i < len(step.Content); i += 2 {
-			if step.Content[i].Value == "id" || hasDollar(step.Content[i+1]) {
+func isReference(n *yaml.Node) bool {
+	return n.Kind == yaml.ScalarNode && strings.HasPrefix(n.Value, "$") && !strings.HasPrefix(n.Value, "$$")
+}
+
+// Examine the arguments themselves, before a reference can resolve to a
+// constant. Keys and names inside legacy {arg: ...} or {use: ...} are data.
+func boundArguments(n *yaml.Node) bool {
+	if n != nil && n.Kind == yaml.MappingNode {
+		for i := 1; i < len(n.Content); i += 2 {
+			if isReference(n.Content[i]) {
 				return true
 			}
 		}
@@ -57,13 +58,21 @@ func usesBindings(body *yaml.Node) bool {
 	return false
 }
 
-func hasDollar(n *yaml.Node) bool {
-	if n.Kind == yaml.ScalarNode {
-		return strings.HasPrefix(n.Value, "$")
-	}
-	for _, child := range n.Content {
-		if hasDollar(child) {
-			return true
+// Only sibling IDs introduce a scope. In particular, passing a parameter
+// called "id" in a nested v0.4 call must not change capture visibility.
+func usesBindings(body *yaml.Node, v Vocabulary, defs map[string]*functionDef) bool {
+	for _, step := range body.Content {
+		if step.Kind != yaml.MappingNode {
+			continue
+		}
+		for i := 0; i < len(step.Content); i += 2 {
+			key, value := step.Content[i].Value, step.Content[i+1]
+			if key == "id" || (key != "call" && isReference(value)) {
+				return true
+			}
+			if (key == "with" || key == "difference" || v[key].Named || defs[key] != nil) && boundArguments(value) {
+				return true
+			}
 		}
 	}
 	return false

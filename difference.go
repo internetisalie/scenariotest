@@ -3,7 +3,6 @@ package scenariotest
 import (
 	"fmt"
 	"math/big"
-	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -25,7 +24,7 @@ func (c *compiler) difference(node *yaml.Node, loc stepLocation, current *scope)
 		var b binding
 		switch f.key {
 		case "from", "to":
-			if strings.HasPrefix(f.value.Value, "$") && !strings.HasPrefix(f.value.Value, "$$") {
+			if isReference(f.value) {
 				b, err = current.number(f.value, label, false)
 			} else {
 				b, err = current.value(f.value, label, false)

@@ -23,7 +23,6 @@ var reservedNames = map[string]bool{
 	"steps":      true,
 	"functions":  true,
 	"params":     true,
-	"outputs":    true,
 	"id":         true,
 	"call":       true,
 	"with":       true,
@@ -135,7 +134,8 @@ func (l Limits) compile(v Vocabulary, document []byte, libraries ...[]byte) ([]S
 		}
 		for field := range action.Fields {
 			_, isVerb := v[field]
-			if strings.TrimSpace(field) == "" || reservedNames[field] || isVerb {
+			reserved := reservedNames[field] && !(action.Named && field == "id")
+			if strings.TrimSpace(field) == "" || reserved || isVerb {
 				return nil, fmt.Errorf("scenariotest: action %q has ambiguous field %q", verb, field)
 			}
 		}
@@ -408,7 +408,6 @@ func parseFunctionDef(name string, node *yaml.Node) (*functionDef, error) {
 	if !hasSteps {
 		return nil, fmt.Errorf("%s: missing steps", context)
 	}
-	def.legacy = def.outputs == nil && !usesBindings(def.body)
 	return def, nil
 }
 
@@ -439,6 +438,7 @@ func sortedDefNames(defs map[string]*functionDef) []string {
 func (l Limits) validateDefinitions(v Vocabulary, defs map[string]*functionDef) error {
 	for _, name := range sortedDefNames(defs) {
 		def := defs[name]
+		def.legacy = def.outputs == nil && !usesBindings(def.body, v, defs)
 		def.calls = make(map[string]bool)
 		check := compiler{limits: l, v: v, defs: defs, template: def}
 		args := make(map[string]binding)
@@ -618,19 +618,11 @@ func (c *compiler) compileMapping(node *yaml.Node, loc stepLocation, current *sc
 		if callee == nil {
 			return fmt.Errorf("%s: call %q: unknown function", context, name)
 		}
-		args, err := parseCallArgs(callee, true, withField, context+": call "+name, current)
-		if err != nil {
-			return err
-		}
-		return c.expandFunction(callee, args, loc, depth, current, id)
+		return c.expandFunction(callee, withField, loc, depth, current, id)
 	}
 	if name, index := findFunctionField(fields, c.defs); index >= 0 {
 		callee := c.defs[name]
-		args, err := parseCallArgs(callee, false, fields[index].value, context+": call "+name, current)
-		if err != nil {
-			return err
-		}
-		return c.expandFunction(callee, args, loc, depth, current, id)
+		return c.expandFunction(callee, fields[index].value, loc, depth, current, id)
 	}
 	actions := actionKeys(fields, c.v)
 	if len(actions) == 0 {
@@ -810,7 +802,11 @@ func (c *compiler) addStep(step Step, loc stepLocation) error {
 	return nil
 }
 
-func (c *compiler) expandFunction(fn *functionDef, args map[string]binding, callLoc stepLocation, depth int, caller *scope, id string) error {
+func (c *compiler) expandFunction(fn *functionDef, node *yaml.Node, callLoc stepLocation, depth int, caller *scope, id string) error {
+	args, err := parseCallArgs(fn, node, callLoc.String()+": call "+fn.name, caller)
+	if err != nil {
+		return err
+	}
 	if c.template != nil {
 		c.template.calls[fn.name] = true
 		if id != "" {
@@ -827,13 +823,12 @@ func (c *compiler) expandFunction(fn *functionDef, args map[string]binding, call
 	}
 	nextDepth := depth + 1
 	current := newScope(args, nil)
-	if fn.legacy && id == "" {
+	if fn.legacy && id == "" && !boundArguments(node) {
 		current.legacy = caller.legacy
 	}
 	frame := callFrame{Call: Call{Name: fn.name, Args: make(map[string]string), Source: callLoc.source}}
 	for key, b := range args {
 		if b.dynamic() {
-			current.legacy = nil
 			if frame.refs == nil {
 				frame.refs = make(map[string]slot)
 			}
@@ -893,11 +888,9 @@ func (l Limits) parseWithinDuration(value, context string) (time.Duration, error
 	return duration, nil
 }
 
-func parseCallArgs(callee *functionDef, legacy bool, node *yaml.Node, context string, current *scope) (map[string]binding, error) {
+func parseCallArgs(callee *functionDef, node *yaml.Node, context string, current *scope) (map[string]binding, error) {
 	args := make(map[string]binding, len(callee.params))
-	if node == nil && !legacy {
-		return nil, fmt.Errorf("%s: arguments must be a mapping", context)
-	}
+	// Only a legacy call without a with field has no argument node.
 	if node != nil {
 		if node.Kind != yaml.MappingNode || node.Tag != "!!map" {
 			return nil, fmt.Errorf("%s: arguments must be a mapping", context)
