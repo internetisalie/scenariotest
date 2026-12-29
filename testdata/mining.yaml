@@ -1,0 +1,91 @@
+functions:
+  pilot.mine:
+    params: [pilot, system, ore]
+    outputs:
+      item: $cargo.item
+      quantity: $cargo.quantity
+      station: $home.station
+    steps:
+      - pilot.location: $pilot
+        id: home
+      - pilot.undock: $pilot
+      - pilot.travel: $pilot
+        destination: $system
+      - mining.findAsteroid: $pilot
+        ore: $ore
+        id: asteroid
+      - mining.activateLaser: $pilot
+        target: $asteroid.id
+      - pilot.awaitFullHold: $pilot
+        within: 5m
+      - pilot.cargo: $pilot
+        id: cargo
+      - pilot.dock: $pilot
+        station: $home.station
+
+  pilot.sell:
+    params: [pilot, item, quantity, station]
+    outputs:
+      revenue: $sale.revenue
+      tax: $sale.tax
+      proceeds: $sale.proceeds
+      balance: $closing.balance
+    steps:
+      - wallet.read: $pilot
+        id: opening
+      - market.quote: $item
+        station: $station
+        quantity: $quantity
+        id: quote
+      - market.sell: $pilot
+        quote: $quote.id
+        id: sale
+      - wallet.read: $pilot
+        id: closing
+      - difference:
+          from: $opening.balance
+          to: $closing.balance
+          equals: $sale.proceeds
+      - pilot.assertEmptyHold: $pilot
+
+  pilot.miningTrip:
+    params: [pilot, system, ore]
+    outputs:
+      quantity: $mining.quantity
+      profit: $selling.proceeds
+      balance: $selling.balance
+    steps:
+      - pilot.mine:
+          pilot: $pilot
+          system: $system
+          ore: $ore
+        id: mining
+      - pilot.sell:
+          pilot: $pilot
+          item: $mining.item
+          quantity: $mining.quantity
+          station: $mining.station
+        id: selling
+
+steps:
+  - pilot.miningTrip:
+      pilot: Alice
+      system: Jita
+      ore: Veldspar
+    id: alice
+
+  - pilot.miningTrip:
+      pilot: Bob
+      system: Amarr
+      ore: Scordite
+    id: bob
+
+  - report.compareTrips:
+      first: $alice.profit
+      second: $bob.profit
+
+  - report.summary:
+      aliceQuantity: $alice.quantity
+      aliceProfit: $alice.profit
+      bobQuantity: $bob.quantity
+      bobProfit: $bob.profit

@@ -5,68 +5,130 @@ performs them and reports state. The runner expands reusable steps, waits
 for observations and explains where a scenario failed.
 
 **Status:** pre-1.0. The Go API, driver contract and YAML syntax can change.
-Pin a release when using the runner in CI. Version 0.4 adds structured
-failures and optional tracing. Use keyed literals for `Step`, which now
-includes source locations and function calls.
+Pin a release when using the runner in CI. Version 0.5 adds whole-value
+bindings, scoped functions and named driver results. Use keyed Go literals
+for `Action` and `Step`.
 
 Use Go 1.26.6 or newer:
 
 ```sh
-go get code.internetisalie.net/scenariotest@v0.4.0
+go get code.internetisalie.net/scenariotest@v0.5.0
 ```
 
 Start with the [counter driver](example_test.go). Run `go test -run ExampleRun`
 in this repository to try it. The [queue test](workflow_test.go) shows how
 to wait for updates and pass a captured job ID to the next step.
+The [mining scenario](testdata/mining.yaml) runs two independent trips,
+checks the proceeds of each sale and compares their results. Run
+`go test -run TestMiningTrips` to try it with a [scripted driver](mining_test.go).
 
 ## Writing a scenario
 
-Use one step or a nonempty `steps` sequence. Each driver verb takes a
-nonempty string target. The host's `Vocabulary` specifies additional
-string fields, whether each is required or can be empty, and any validation.
+Use one step or a nonempty `steps` sequence. Most driver verbs take a
+nonempty string target and optional fields. A verb declared with `Named: true`
+accepts a mapping of fields without a target. The host's `Vocabulary`
+defines the fields, whether each is required or can be empty, and any validation.
 An `inspect: true` step returns the driver's state. Quote strings that look
 like numbers or booleans. Duplicate keys, YAML aliases, multiple documents
 and undeclared fields are rejected.
 
-## Calls
+## Calls and named outputs
+
+`params` names the inputs to a function. Give a call an `id` to use its
+results in later steps. `outputs` lists the values that callers can read.
 
 ```yaml
 functions:
   batch.start:
-    params: [name]
+    params: [name, queue]
+    outputs:
+      job: $submitted
     steps:
-      - job.submit: {arg: name}
-      - job.latest: {arg: name}
-        capture: id
+      - job.submit: $name
+        queue: $queue
+      - job.latest: $name
+        capture: submitted
 steps:
-  - batch.start: {name: "one: #2"}
-  - job.progress: {use: id}
+  - queue.select: priority
+    capture: selected
+  - batch.start: {name: "one: #2", queue: $selected}
+    id: first
+  - batch.start: {name: backup, queue: normal}
+    id: second
+  - job.progress: $first.job
     unit: bytes
     ge: 100
     within: 2s
-  - job.close: {use: id}
+  - job.close: $first.job
+  - job.close: $second.job
 ```
 
-Here the driver defines `job.submit`, `job.latest`, `job.progress` and
-`job.close`. The author defines `batch.start`. A dot is part of the key.
-Write `batch.start: {name: sample}` or the equivalent block mapping.
-For a function with `params: []`, pass `{}`. The older
-`{call: batch.start, with: {name: sample}}` syntax remains valid.
+Both calls capture `submitted` locally. `$first.job` still holds the first
+job ID after the second call. A caller can only see declared outputs. Nested
+functions can pass them on by listing them in their own `outputs`.
+An unknown output, a reference to a later step or a duplicate step ID in
+one scope fails before the first driver operation.
 
-Each argument is a string. Quote numbers, booleans and empty strings.
-Use `{arg: name}` for a whole value inside the function, including when
-forwarding a parameter to another call. There is no string interpolation.
+Use `$name` for a parameter or capture and `$id.output` for an earlier
+result. References occupy the entire value. There is no interpolation.
+Write `$$name` for the literal `$name`. Text returned by a driver is data
+and is never reinterpreted as a reference.
+
+Arguments can mix literals and bindings. Use a flow mapping as above or
+one field per line. For a function with `params: []`, pass `{}`. Quote
+string arguments that look like numbers, booleans or empty values.
+
 The host can pass a document containing just `functions` as a library.
 There are no file directives. Definitions must be unique across libraries
 and the scenario, and cannot shadow a verb. Calls can nest up to 16 levels.
 Recursion is rejected. The expanded document can contain up to 512 steps.
 
+### Driver outputs
+
+A single driver operation can produce multiple strings. For example,
+`pilot.cargo` returns both the item and its quantity. `report.summary`
+accepts two named fields:
+
+```go
+verbs := scenariotest.Vocabulary{
+    "pilot.cargo": {Observe: true, Outputs: []string{"item", "quantity"}},
+    "report.summary": {Named: true, Fields: map[string]scenariotest.Field{
+        "item": {Required: true}, "count": {Required: true},
+    }},
+}
+```
+
+```yaml
+steps:
+  - pilot.cargo: Alice
+    id: cargo
+  - report.summary: {item: $cargo.item, count: $cargo.quantity}
+```
+
+For verbs with `Outputs`, implement `OutputDriver` alongside `Driver`:
+
+```go
+func (d *driver) TryOutputs(ctx context.Context, s scenariotest.Step) (bool, string, map[string]string, error) {
+    // This driver's only verb with outputs is pilot.cargo.
+    item, count, err := d.cargo(ctx, s.Target)
+    if err != nil {
+        return false, "", nil, err
+    }
+    return true, "", map[string]string{"item": item, "quantity": count}, nil
+}
+```
+
+The runner calls exactly one method per attempt: `TryOutputs` for a verb
+declaring outputs and `Try` for other verbs. The second return value is
+the usual observation string. The map supplies the declared outputs.
+Actions that change state can also return named results, such as a sale
+receipt. The same rules on readiness and cancellation apply to both methods.
+
 ## Observations
 
 A driver marks verbs that read state with `Observe: true`. Use `capture` to
-name the successful observation's string and `{use: id}` in a later target
-or driver field. Captures are single assignment per run, including across
-function calls. A new document starts fresh. Dynamic values are checked
+name the successful observation's string and `$name` to use it in a later
+step. A new document starts fresh. Dynamic values are checked
 before dispatch. A bad value can stop a run after earlier steps have executed.
 
 An observation can have one numeric comparison: `gt`, `ge`, `lt` or `le`.
@@ -87,14 +149,22 @@ steps:
     capture: amount
   - settled.balance: account
     capture: closing
-  - difference: {from: opening, to: closing, equals: {use: amount}}
+  - difference: {from: $opening, to: $closing, equals: $amount}
 ```
 
-`from` and `to` name existing captures. This step asserts `to - from`
+This step asserts `to - from = equals`
 exactly once, without rounding. The driver should report `settled.balance`
 as ready only after the deposit has cleared. The runner rejects missing
 references before any input and checks the observed decimal values at run
 time. `difference` is a reserved name as of v0.3.
+
+### Upgrading from 0.4
+
+The older `call`/`with`, `{arg: name}` and `{use: name}` forms and bare
+capture names in `difference.from` and `difference.to` remain available.
+Check existing literal dollar strings and uses of the new `id` key.
+When converting a function that shared captures with its caller, declare
+its outputs, give each call an ID and change the caller to use `$id.output`.
 
 ## Host contract
 
