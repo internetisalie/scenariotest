@@ -166,6 +166,8 @@ time. `difference` is a reserved name as of v0.3.
 
 The older `call`/`with`, `{arg: name}` and `{use: name}` forms and bare
 capture names in `difference.from` and `difference.to` remain available.
+In those two fields `{arg: x}` supplies a static capture *name*.
+Use `$x` to pass the decimal value itself, including a runtime result.
 Escape literal leading dollar signs. `id` is now reserved for step IDs:
 rename verbs, functions and sibling fields called `id`. A parameter,
 output or field inside a `Named` mapping can still be called `id`.

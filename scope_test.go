@@ -62,3 +62,31 @@ func TestOutputNamesInDriverFields(t *testing.T) {
 		t.Fatalf("driver fields: %+v, %v", steps, err)
 	}
 }
+
+func TestDifferenceCaptureNamesAreStatic(t *testing.T) {
+	const doc = `functions:
+  verify:
+    params: [x]
+    steps:
+      - read: opening
+        capture: "1"
+      - read: closing
+        capture: last
+      - difference: {from: {arg: x}, to: last, equals: 2}
+steps:
+  - read: amount
+    capture: amount
+  - verify: {x: $amount}`
+	v := scenariotest.Vocabulary{"read": {Observe: true}}
+	if _, err := scenariotest.Compile(v, []byte(doc)); err == nil || !strings.Contains(err.Error(), "static") {
+		t.Errorf("dynamic capture name should fail preflight: %v", err)
+	}
+	for _, valid := range []string{
+		strings.Replace(doc, "{arg: x}", "$x", 1),
+		strings.Replace(doc, "$amount", `"1"`, 1),
+	} {
+		if _, err := scenariotest.Compile(v, []byte(valid)); err != nil {
+			t.Error(err)
+		}
+	}
+}

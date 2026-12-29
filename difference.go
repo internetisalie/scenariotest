@@ -28,6 +28,9 @@ func (c *compiler) difference(node *yaml.Node, loc stepLocation, current *scope)
 				b, err = current.number(f.value, label, false)
 			} else {
 				b, err = current.value(f.value, label, false)
+				if err == nil && b.dynamic() && c.template == nil {
+					return fmt.Errorf("%s: capture name must be static; use $name for a numeric operand", label)
+				}
 				if err == nil && !b.dynamic() {
 					b, err = current.capture(b.text, label)
 				}
